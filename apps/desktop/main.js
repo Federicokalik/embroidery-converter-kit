@@ -29,6 +29,18 @@ const RELEASES_API =
 const RELEASES_PAGE =
   'https://github.com/Federicokalik/embroidery-converter-kit/releases/latest';
 
+/** The locales the renderer is prerendered in (LANGS in apps/web/src/i18n). */
+const LANGS = ['it', 'en', 'fr', 'de', 'es', 'pt'];
+
+/** First supported system language ('de-AT' → 'de'); English otherwise. */
+function systemLang() {
+  for (const tag of app.getPreferredSystemLanguages()) {
+    const code = tag.toLowerCase().split(/[-_]/, 1)[0];
+    if (LANGS.includes(code)) return code;
+  }
+  return 'en';
+}
+
 /** 'v0.2.1' → [0, 2, 1]; anything unparsable → null. */
 function parseVersion(tag) {
   const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(tag).trim());
@@ -61,15 +73,38 @@ async function checkForUpdate() {
   }
 }
 
+/** The dialog strings of every locale, generated from the web i18n store by
+ *  apps/web/src/pages/app/desktop-strings.json.ts. */
+function dialogStrings() {
+  return JSON.parse(
+    fs.readFileSync(path.join(RENDERER_DIR, 'app', 'desktop-strings.json'), 'utf8'),
+  );
+}
+
+/** Dialog translator for the language the app is being used in: the last one
+ *  picked in the selector, else the system one (same rule as startPage). */
+async function dialogTranslator(win) {
+  let lang = null;
+  try {
+    lang = await win.webContents.executeJavaScript(`localStorage.getItem('ricuci-lang')`);
+  } catch {
+    // Page gone or storage unavailable: the system language will do.
+  }
+  const strings = dialogStrings()[LANGS.includes(lang) ? lang : systemLang()];
+  return (key, version = '') => strings[`app.update.${key}`].replace('{version}', version);
+}
+
 async function notifyUpdate(win) {
   const update = await checkForUpdate();
   if (update === null || win.isDestroyed()) return;
+  const t = await dialogTranslator(win);
+  if (win.isDestroyed()) return;
   const { response } = await dialog.showMessageBox(win, {
     type: 'info',
     title: 'Ricuci',
-    message: `È disponibile Ricuci ${update.tag}`,
-    detail: 'Scarica la nuova versione dalla pagina delle release.',
-    buttons: ['Scarica', 'Più tardi'],
+    message: t('available', update.tag),
+    detail: t('availableDetail'),
+    buttons: [t('download'), t('later')],
     defaultId: 0,
     cancelId: 1,
   });
@@ -99,12 +134,14 @@ async function runUpdater(win) {
 
   autoUpdater.on('update-downloaded', async (info) => {
     if (win.isDestroyed()) return;
+    const t = await dialogTranslator(win);
+    if (win.isDestroyed()) return;
     const { response } = await dialog.showMessageBox(win, {
       type: 'info',
       title: 'Ricuci',
-      message: `Ricuci ${info.version} è pronto`,
-      detail: 'La nuova versione è stata scaricata. Riavvia per installarla.',
-      buttons: ['Riavvia ora', 'Al prossimo avvio'],
+      message: t('ready', info.version),
+      detail: t('readyDetail'),
+      buttons: [t('restart'), t('nextLaunch')],
       defaultId: 0,
       cancelId: 1,
     });
@@ -125,18 +162,6 @@ protocol.registerSchemesAsPrivileged([
     privileges: { standard: true, secure: true, supportFetchAPI: true },
   },
 ]);
-
-/** The locales the renderer is prerendered in (LANGS in apps/web/src/i18n). */
-const LANGS = ['it', 'en', 'fr', 'de', 'es', 'pt'];
-
-/** First supported system language ('de-AT' → 'de'); English otherwise. */
-function systemLang() {
-  for (const tag of app.getPreferredSystemLanguages()) {
-    const code = tag.toLowerCase().split(/[-_]/, 1)[0];
-    if (LANGS.includes(code)) return code;
-  }
-  return 'en';
-}
 
 /**
  * app://-/ → a blank page that forwards to the converter in the language last
@@ -258,6 +283,8 @@ function runSmokeTest(win) {
         restarted = true;
         void wc.loadURL('app://-/');
       } else {
+        const missing = LANGS.filter((l) => !dialogStrings()[l]?.['app.update.available']);
+        if (missing.length > 0) return fail(`no dialog strings for ${missing}`);
         clearTimeout(timeout);
         console.log('SMOKE_OK title=%s url=%s', wc.getTitle(), wc.getURL());
         app.quit();
