@@ -3,8 +3,9 @@
  *
  * Loads the Astro build (synced into renderer/ by scripts/sync-renderer.mjs)
  * through a custom app:// protocol so the site's absolute asset URLs work
- * unchanged. The app is the converter only: the root route is mapped onto
- * /convert/, the marketing landing is never reachable.
+ * unchanged. The app is the converter only: every landing route (the root and
+ * /<lang>/) is mapped onto that language's converter, the marketing landing is
+ * never reachable.
  *
  * Conversion stays 100% local, exactly like in the browser: no design data
  * ever leaves the machine (fonts are bundled, OFL). The only network traffic
@@ -126,8 +127,9 @@ protocol.registerSchemesAsPrivileged([
 /** app://-/<path> → file inside renderer/ (directory routes get index.html). */
 function resolveRendererFile(requestUrl) {
   let pathname = decodeURIComponent(new URL(requestUrl).pathname);
-  // The desktop app is the converter only: serve it at the root.
-  if (pathname === '/' || pathname === '') pathname = '/convert/';
+  // The landings are pruned from the desktop build: serve the converter in the
+  // same language instead ('/' -> /convert/, '/en/' -> /en/convert/).
+  if (/^\/(?:[a-z]{2}\/?)?$/.test(pathname)) pathname = path.posix.join(pathname, 'convert/');
   if (pathname.endsWith('/')) pathname += 'index.html';
   if (path.extname(pathname) === '') pathname += '/index.html';
   const resolved = path.normalize(path.join(RENDERER_DIR, pathname));
@@ -175,19 +177,56 @@ function createWindow() {
   });
 
   win.removeMenu();
-  void win.loadURL('app://-/');
+  // The real converter URL, not '/': the language selector derives the sibling
+  // page from location.pathname, so it must see the actual logical path.
+  void win.loadURL('app://-/convert/');
 
-  if (SMOKE_TEST) {
-    win.webContents.on('did-finish-load', () => {
-      console.log('SMOKE_OK title=%s url=%s', win.webContents.getTitle(), win.webContents.getURL());
-      app.quit();
-    });
-    win.webContents.on('did-fail-load', (_e, code, desc) => {
-      console.error('SMOKE_FAIL %d %s', code, desc);
-      app.exit(1);
-    });
-  }
+  if (SMOKE_TEST) runSmokeTest(win);
   return win;
+}
+
+/** Load the converter, then walk the language selector through every locale:
+ *  each switch is a real navigation and must land on that language's page. */
+function runSmokeTest(win) {
+  const wc = win.webContents;
+  const fail = (reason) => {
+    console.error('SMOKE_FAIL %s', reason);
+    app.exit(1);
+  };
+  const timeout = setTimeout(() => fail(`timeout at ${wc.getURL()}`), 30_000);
+  let pending = null; // locales still to visit, read from the selector itself
+  let expected = 'it';
+
+  wc.on('did-fail-load', (_e, code, desc, url) => fail(`${code} ${desc} ${url}`));
+  wc.on('did-finish-load', async () => {
+    try {
+      const page = await wc.executeJavaScript(`({
+        lang: document.documentElement.lang,
+        options: [...document.querySelectorAll('#lang-select option')].map((o) => o.value),
+        converter: document.querySelector('input[type=file]') !== null,
+      })`);
+      if (page.lang !== expected || !page.converter || page.options.length < 2) {
+        return fail(`expected the ${expected} converter at ${wc.getURL()}, got ${JSON.stringify(page)}`);
+      }
+      console.log('SMOKE_PAGE lang=%s url=%s', page.lang, wc.getURL());
+
+      // Every other locale, then back to Italian.
+      pending ??= [...page.options.filter((l) => l !== 'it'), 'it'];
+      if (pending.length === 0) {
+        clearTimeout(timeout);
+        console.log('SMOKE_OK title=%s url=%s', wc.getTitle(), wc.getURL());
+        return app.quit();
+      }
+      expected = pending.shift();
+      await wc.executeJavaScript(`{
+        const sel = document.querySelector('#lang-select');
+        sel.value = ${JSON.stringify(expected)};
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }`);
+    } catch (err) {
+      fail(String(err));
+    }
+  });
 }
 
 app.whenReady().then(() => {
