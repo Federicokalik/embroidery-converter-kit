@@ -3,9 +3,9 @@
  *
  * Loads the Astro build (synced into renderer/ by scripts/sync-renderer.mjs)
  * through a custom app:// protocol so the site's absolute asset URLs work
- * unchanged. The app is the converter only: every landing route (the root and
- * /<lang>/) is mapped onto that language's converter, the marketing landing is
- * never reachable.
+ * unchanged. The app is the converter only: the root picks the startup language
+ * (see startPage), /<lang>/ is mapped onto that language's converter, and the
+ * marketing landing is never reachable.
  *
  * Conversion stays 100% local, exactly like in the browser: no design data
  * ever leaves the machine (fonts are bundled, OFL). The only network traffic
@@ -15,6 +15,8 @@
  * RICUCI_NO_UPDATE_CHECK=1.
  */
 const { app, BrowserWindow, dialog, net, protocol, shell } = require('electron');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -124,12 +126,40 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+/** The locales the renderer is prerendered in (LANGS in apps/web/src/i18n). */
+const LANGS = ['it', 'en', 'fr', 'de', 'es', 'pt'];
+
+/** First supported system language ('de-AT' → 'de'); English otherwise. */
+function systemLang() {
+  for (const tag of app.getPreferredSystemLanguages()) {
+    const code = tag.toLowerCase().split(/[-_]/, 1)[0];
+    if (LANGS.includes(code)) return code;
+  }
+  return 'en';
+}
+
+/**
+ * app://-/ → a blank page that forwards to the converter in the language last
+ * picked in the selector, or in the system one until the user picks any. The
+ * choice lives in the renderer's localStorage ('ricuci-lang', written by
+ * lang-switch.ts), so only a page on this origin can read it.
+ */
+function startPage() {
+  const html = `<!doctype html><meta charset="utf-8"><title>Ricuci</title><script>
+    let lang = null;
+    try { lang = localStorage.getItem('ricuci-lang'); } catch {}
+    if (!${JSON.stringify(LANGS)}.includes(lang)) lang = ${JSON.stringify(systemLang())};
+    location.replace(lang === 'it' ? '/convert/' : '/' + lang + '/convert/');
+  </script>`;
+  return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+}
+
 /** app://-/<path> → file inside renderer/ (directory routes get index.html). */
 function resolveRendererFile(requestUrl) {
   let pathname = decodeURIComponent(new URL(requestUrl).pathname);
   // The landings are pruned from the desktop build: serve the converter in the
-  // same language instead ('/' -> /convert/, '/en/' -> /en/convert/).
-  if (/^\/(?:[a-z]{2}\/?)?$/.test(pathname)) pathname = path.posix.join(pathname, 'convert/');
+  // same language instead ('/en/' -> /en/convert/). '/' itself is startPage().
+  if (/^\/[a-z]{2}\/?$/.test(pathname)) pathname = path.posix.join(pathname, 'convert/');
   if (pathname.endsWith('/')) pathname += 'index.html';
   if (path.extname(pathname) === '') pathname += '/index.html';
   const resolved = path.normalize(path.join(RENDERER_DIR, pathname));
@@ -177,16 +207,17 @@ function createWindow() {
   });
 
   win.removeMenu();
-  // The real converter URL, not '/': the language selector derives the sibling
-  // page from location.pathname, so it must see the actual logical path.
-  void win.loadURL('app://-/convert/');
+  // startPage() forwards to the real converter URL: the language selector
+  // derives the sibling page from location.pathname, so it must see it.
+  void win.loadURL('app://-/');
 
   if (SMOKE_TEST) runSmokeTest(win);
   return win;
 }
 
-/** Load the converter, then walk the language selector through every locale:
- *  each switch is a real navigation and must land on that language's page. */
+/** Start in the system language, walk the selector through every locale (each
+ *  switch is a real navigation and must land on that language's page), then
+ *  start again: the last choice must have been remembered. */
 function runSmokeTest(win) {
   const wc = win.webContents;
   const fail = (reason) => {
@@ -194,43 +225,57 @@ function runSmokeTest(win) {
     app.exit(1);
   };
   const timeout = setTimeout(() => fail(`timeout at ${wc.getURL()}`), 30_000);
-  let pending = null; // locales still to visit, read from the selector itself
-  let expected = 'it';
+  let expected = systemLang();
+  const pending = LANGS.filter((l) => l !== expected);
+  let restarted = false;
 
-  wc.on('did-fail-load', (_e, code, desc, url) => fail(`${code} ${desc} ${url}`));
+  wc.on('did-fail-load', (_e, code, desc, url) => {
+    // -3 (ERR_ABORTED) is startPage() being replaced by the converter.
+    if (code !== -3) fail(`${code} ${desc} ${url}`);
+  });
   wc.on('did-finish-load', async () => {
+    if (wc.getURL() === 'app://-/') return; // startPage(), about to forward
     try {
       const page = await wc.executeJavaScript(`({
         lang: document.documentElement.lang,
         options: [...document.querySelectorAll('#lang-select option')].map((o) => o.value),
         converter: document.querySelector('input[type=file]') !== null,
       })`);
-      if (page.lang !== expected || !page.converter || page.options.length < 2) {
+      const complete = page.converter && page.options.join() === LANGS.join();
+      if (page.lang !== expected || !complete) {
         return fail(`expected the ${expected} converter at ${wc.getURL()}, got ${JSON.stringify(page)}`);
       }
       console.log('SMOKE_PAGE lang=%s url=%s', page.lang, wc.getURL());
 
-      // Every other locale, then back to Italian.
-      pending ??= [...page.options.filter((l) => l !== 'it'), 'it'];
-      if (pending.length === 0) {
+      if (pending.length > 0) {
+        expected = pending.shift();
+        await wc.executeJavaScript(`{
+          const sel = document.querySelector('#lang-select');
+          sel.value = ${JSON.stringify(expected)};
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }`);
+      } else if (!restarted) {
+        restarted = true;
+        void wc.loadURL('app://-/');
+      } else {
         clearTimeout(timeout);
         console.log('SMOKE_OK title=%s url=%s', wc.getTitle(), wc.getURL());
-        return app.quit();
+        app.quit();
       }
-      expected = pending.shift();
-      await wc.executeJavaScript(`{
-        const sel = document.querySelector('#lang-select');
-        sel.value = ${JSON.stringify(expected)};
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
-      }`);
     } catch (err) {
       fail(String(err));
     }
   });
 }
 
+// A throwaway profile: the test must neither read nor change the user's choice.
+if (SMOKE_TEST) {
+  app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'ricuci-smoke-')));
+}
+
 app.whenReady().then(() => {
   protocol.handle('app', (request) => {
+    if (new URL(request.url).pathname === '/') return startPage();
     const file = resolveRendererFile(request.url);
     if (file === null) return new Response('forbidden', { status: 403 });
     return net.fetch(pathToFileURL(file).toString());
